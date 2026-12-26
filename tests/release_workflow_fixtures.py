@@ -14,7 +14,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 DRAFT = (ROOT / ".github/workflows/windows-draft-release.yml").read_text(encoding="utf-8")
 BUILD = (ROOT / ".github/workflows/windows-rust-candidate.yml").read_text(encoding="utf-8")
+PROVENANCE = (ROOT / ".github/workflows/windows-candidate-provenance.yml").read_text(encoding="utf-8")
 SHA = "1" * 40
+SIGNER = "a" * 40
 REPO = "LanceOsom/agentup"
 ZIP = "agentup-v0.2.0-windows-x64-unsigned.zip"
 ARTIFACT = "portable-agentup-" + SHA
@@ -137,7 +139,7 @@ def main():
         base = os.environ.copy()
         base.update(GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF="refs/heads/main",
                     GITHUB_SHA=SHA, APPROVED_SHA=SHA, GITHUB_REPOSITORY=REPO,
-                    VERSION="0.2.0", ARTIFACT_NAME=ARTIFACT, GITHUB_ENV=str(root/"env.txt"),
+                    VERSION="0.2.0", SIGNER_SHA=SIGNER, ARTIFACT_NAME=ARTIFACT, GITHUB_ENV=str(root/"env.txt"),
                     ZIP_NAME=ZIP, SLUG="agentup", FILES="agentup.exe,agentupw.exe,LICENSE,README.md")
         manifest = fixture(root)
         base["ZIP_SHA256"] = manifest["archive_sha256"]
@@ -153,9 +155,10 @@ def main():
             ("trailing LF in version",{"VERSION":"0.2.0\n"}),
             ("uppercase ZIP hash",{"ZIP_SHA256":"A"*64}),
             ("newline ZIP hash",{"ZIP_SHA256":"1"*64+"\n"}),
+            ("newline signer SHA",{"SIGNER_SHA":SIGNER+"\n"}),
         ]:
             (root/"env.txt").write_text("")
-            reason = "Exact approved main SHA required" if label == "uppercase exact SHA" else "Invalid release version or SHA-256"
+            reason = {"uppercase exact SHA":"Exact approved main SHA required", "newline signer SHA":"Invalid expected signer SHA"}.get(label, "Invalid release version or SHA-256")
             run(guard,root,{**base,**updates},False,label,expected_error=reason)
             assert not (root/"env.txt").read_bytes(), label
         run(build_guard,root,{**base,"GITHUB_REPOSITORY":"LanceOsom/cursorpop"},False,"CursorPop GNU disabled",expected_error="CursorPop GNU distribution blocked")
@@ -234,6 +237,41 @@ def main():
             "stream guard aggregate bound",
             expected_error="ZIP streamed size exceeds bound",
         )
+        # The isolated attestation job and draft must use the identical audited
+        # artifact verifier, and the draft provenance gate must precede POST.
+        provenance_guard = extract(PROVENANCE, "Require trusted main candidate and allowed repository")
+        assert extract(PROVENANCE, "Independently verify artifact without executing it") == verify
+        assert DRAFT.index("Require cryptographic provenance for both exact subjects") < DRAFT.index("Create unpublished unsigned prerelease draft only")
+        assert "id-token: write" not in BUILD and "attestations: write" not in BUILD and "id-token: write" not in DRAFT
+        run(provenance_guard, root, {**base, "GITHUB_EVENT_NAME": "push"}, True, "provenance trusted main push")
+        run(provenance_guard, root, {**base, "GITHUB_EVENT_NAME": "pull_request"}, False, "provenance PR blocked", expected_error="Trusted main candidate required")
+        run(provenance_guard, root, {**base, "SIGNER_SHA": SIGNER.upper() + "\n"}, False, "provenance malformed signer blocked", expected_error="Invalid expected signer SHA")
+        verify_attestation = extract(DRAFT, "Require cryptographic provenance for both exact subjects")
+        verify_bundle = extract(PROVENANCE, "Require cryptographic provenance for both exact subjects")
+        assert verify_bundle.replace("--bundle $env:ATTESTATION_BUNDLE ", "").replace("stop before release", "stop without drafting") == verify_attestation
+        provenance_mock = r"""
+$global:LASTEXITCODE = 0
+$global:verified = @()
+function gh {
+    $a = @($args)
+    $expected = @('attestation','verify',"candidate/$($env:ZIP_NAME)")
+    if ($global:verified.Count -eq 1) { $expected[2] = 'candidate/release-manifest.json' }
+    if ($env:ATTESTATION_BUNDLE) { $expected += @('--bundle',$env:ATTESTATION_BUNDLE) }
+    $expected += @('--repo',$env:GITHUB_REPOSITORY,'--signer-workflow','LanceOsom/.github/.github/workflows/windows-candidate-provenance.yml','--signer-digest',$env:SIGNER_SHA,'--source-digest',$env:GITHUB_SHA,'--source-ref','refs/heads/main','--deny-self-hosted-runners','--predicate-type','https://slsa.dev/provenance/v1')
+    if ($a.Count -ne $expected.Count -or ($a -join '|') -cne ($expected -join '|')) { throw 'Unexpected attestation verification arguments' }
+    $global:verified += $a[2]
+    $global:LASTEXITCODE = 0
+    if ($env:MOCK_MODE -ceq 'missing_zip' -or ($env:MOCK_MODE -ceq 'invalid_manifest' -and $global:verified.Count -eq 2)) { $global:LASTEXITCODE = 1 }
+}
+"""
+        for mode, success in [("valid", True), ("missing_zip", False), ("invalid_manifest", False)]:
+            # Run the exact draft gate before a synthetic mutation sentinel.
+            marker = root / "draft-mutation.txt"
+            marker.unlink(missing_ok=True)
+            tail = "\nif ($global:verified.Count -ne 2) { throw 'Both subjects required' }; 'POST' | Set-Content draft-mutation.txt\n"
+            run(verify_attestation + tail, root, {**base, "MOCK_MODE":mode}, success, "draft provenance " + mode, prefix=provenance_mock, expected_error=None if success else "Missing or invalid artifact provenance")
+            assert marker.exists() == success
+        run(verify_bundle + "\nif ($global:verified.Count -ne 2) { throw 'Both subjects required' }\n", root, {**base, "MOCK_MODE":"valid", "ATTESTATION_BUNDLE":"fixture-bundle.jsonl"}, True, "local provenance bundle both subjects", prefix=provenance_mock)
         for mode,success in [
             ("clean",True),("duplicate",False),("pagination_failure",False),("invalid_page",False),("invalid_record",False),
             ("tag_exists",False),("tag_unavailable",False),("wrong_create_sha",False),

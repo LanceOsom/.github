@@ -14,14 +14,21 @@ on:
       zip_sha256:
         required: true
         type: string
+      signer_sha:
+        required: true
+        type: string
 permissions:
-  contents: write
+  contents: read
 # Reusable workflows share the caller repository's concurrency namespace.
 concurrency:
   group: windows-release-${{ github.repository }}-v${{ inputs.version }}
   cancel-in-progress: false
 jobs:
   draft:
+    name: Verify provenance and create unpublished draft
+    permissions:
+      contents: write # Create an explicitly approved draft and upload verified assets.
+      attestations: read # Verify both exact subjects before any release mutation.
     runs-on: windows-latest
     timeout-minutes: 10
     env:
@@ -29,6 +36,7 @@ jobs:
       VERSION: ${{ inputs.version }}
       ARTIFACT_NAME: ${{ inputs.artifact_name }}
       ZIP_SHA256: ${{ inputs.zip_sha256 }}
+      SIGNER_SHA: ${{ inputs.signer_sha }}
     defaults:
       run:
         shell: pwsh
@@ -44,6 +52,7 @@ jobs:
             default { throw 'Draft not enabled for this repository; CursorPop tag/version needs reconciliation first' }
           }
           if ($env:ARTIFACT_NAME -cne "portable-$slug-$env:GITHUB_SHA") { throw 'Artifact name does not match approved SHA' }
+          if ($env:SIGNER_SHA -cnotmatch '\A[a-f0-9]{40}\z') { throw 'Invalid expected signer SHA' }
           @("SLUG=$slug", "FILES=$files", "ZIP_NAME=$slug-v$env:VERSION-windows-x64-unsigned.zip") | Out-File -LiteralPath $env:GITHUB_ENV -Append -Encoding utf8
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -105,6 +114,15 @@ jobs:
               if ($hash -cne $want) { throw "ZIP checksum mismatch: $($entry.Name)" }
             }
           } finally { $archive.Dispose() }
+      - name: Require cryptographic provenance for both exact subjects
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($name in @($env:ZIP_NAME,'release-manifest.json')) {
+            gh attestation verify "candidate/$name" --repo $env:GITHUB_REPOSITORY --signer-workflow 'LanceOsom/.github/.github/workflows/windows-candidate-provenance.yml' --signer-digest $env:SIGNER_SHA --source-digest $env:GITHUB_SHA --source-ref 'refs/heads/main' --deny-self-hosted-runners --predicate-type 'https://slsa.dev/provenance/v1'
+            if ($LASTEXITCODE -ne 0) { throw 'Missing or invalid artifact provenance; stop without drafting' }
+          }
       - name: Create unpublished unsigned prerelease draft only
         env:
           GH_TOKEN: ${{ github.token }}
@@ -147,7 +165,7 @@ jobs:
             $proof[$name] = @{ size=$file.Length; digest="sha256:$digest" }
           }
           if ($proof[$env:ZIP_NAME].digest -cne "sha256:$env:ZIP_SHA256") { throw 'Approved ZIP changed' }
-          $body = @('Unsigned Windows x64 portable PRE-RELEASE. Verify both the ZIP and extracted file checksums. Do not bypass Windows security warnings; build from reviewed source if needed.', "Source: $env:GITHUB_SHA", "Archive SHA-256: $env:ZIP_SHA256", 'No automatic publishing, signing or marketplace submission.') -join [Environment]::NewLine
+          $body = @('Unsigned Windows x64 portable PRE-RELEASE. Verify both the ZIP and extracted file checksums. Do not bypass Windows security warnings; build from reviewed source if needed.', "Source: $env:GITHUB_SHA", "Archive SHA-256: $env:ZIP_SHA256", 'GitHub build provenance verified for the ZIP and manifest; this is not Windows code signing. No automatic publishing or marketplace submission.') -join [Environment]::NewLine
           @{ tag_name=$tag; target_commitish=$env:GITHUB_SHA; name="$env:SLUG $env:VERSION (unsigned preview)"; body=$body; draft=$true; prerelease=$true } | ConvertTo-Json -Compress | Set-Content -LiteralPath draft-request.json -Encoding utf8NoBOM
           $created = Invoke-GhJson @('--method','POST',"$repoPath/releases",'--header','Content-Type: application/json','--input','draft-request.json')
           $id = $created.id

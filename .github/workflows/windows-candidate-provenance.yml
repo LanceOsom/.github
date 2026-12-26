@@ -1,0 +1,128 @@
+name: Reusable Windows candidate provenance
+on:
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+      artifact_name:
+        required: true
+        type: string
+      zip_sha256:
+        required: true
+        type: string
+      signer_sha:
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  attest:
+    name: Attest verified candidate
+    if: github.event.repository.private == false && github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write # Obtain short-lived OIDC identity for native GitHub provenance.
+      attestations: write # Store signed build claims for this public caller repository.
+    env:
+      VERSION: ${{ inputs.version }}
+      ARTIFACT_NAME: ${{ inputs.artifact_name }}
+      ZIP_SHA256: ${{ inputs.zip_sha256 }}
+      SIGNER_SHA: ${{ inputs.signer_sha }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Require trusted main candidate and allowed repository
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_EVENT_NAME -cnotin @('push','workflow_dispatch') -or $env:GITHUB_REF -cne 'refs/heads/main' -or $env:GITHUB_SHA -cnotmatch '\A[a-f0-9]{40}\z') { throw 'Trusted main candidate required' }
+          if ($env:VERSION.Length -gt 60 -or $env:VERSION -cnotmatch '\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z' -or $env:ZIP_SHA256 -cnotmatch '\A[a-f0-9]{64}\z') { throw 'Invalid release version or SHA-256' }
+          switch ($env:GITHUB_REPOSITORY.ToLowerInvariant()) {
+            'lanceosom/agentup' { $slug='agentup'; $files='agentup.exe,agentupw.exe,LICENSE,README.md' }
+            'lanceosom/butler-win' { $slug='butler-win'; $files='butler.exe,LICENSE,README.md,THIRD_PARTY_LICENSES.md' }
+            default { throw 'Provenance not enabled for this repository' }
+          }
+          if ($env:ARTIFACT_NAME -cne "portable-$slug-$env:GITHUB_SHA") { throw 'Artifact name does not match candidate SHA' }
+          if ($env:SIGNER_SHA -cnotmatch '\A[a-f0-9]{40}\z') { throw 'Invalid expected signer SHA' }
+          @("SLUG=$slug", "FILES=$files", "ZIP_NAME=$slug-v$env:VERSION-windows-x64-unsigned.zip") | Out-File -LiteralPath $env:GITHUB_ENV -Append -Encoding utf8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: candidate
+          digest-mismatch: error
+      - name: Independently verify artifact without executing it
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expected = @($env:FILES -split ',')
+          $outer = @(Get-ChildItem -LiteralPath candidate -Force | Select-Object -ExpandProperty Name)
+          if (@(Compare-Object -CaseSensitive -ReferenceObject @($env:ZIP_NAME,'SHA256SUMS.txt','release-manifest.json') -DifferenceObject $outer).Count -ne 0) { throw 'Unexpected artifact contents' }
+          foreach ($name in $outer) {
+            $item = Get-Item -LiteralPath "candidate/$name" -Force
+            $limit = if ($name -ceq $env:ZIP_NAME) { 100MB } else { 32KB }
+            if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -le 0 -or $item.Length -gt $limit) { throw 'Invalid outer artifact file' }
+          }
+          $raw = Get-Content -LiteralPath candidate/release-manifest.json -Raw
+          $document = [System.Text.Json.JsonDocument]::Parse($raw)
+          try {
+            if ($document.RootElement.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { throw 'Manifest must be an object' }
+            $keys = @('schema','repository','commit','version','toolchain','archive','archive_sha256','artifact','unsigned')
+            $actualKeys = @($document.RootElement.EnumerateObject() | ForEach-Object Name)
+            if ($actualKeys.Count -ne $keys.Count -or @((Compare-Object -CaseSensitive -ReferenceObject $keys -DifferenceObject $actualKeys)).Count -ne 0) { throw 'Unexpected or duplicate manifest keys' }
+          } finally { $document.Dispose() }
+          $manifest = $raw | ConvertFrom-Json
+          foreach ($field in @('repository','commit','version','toolchain','archive','archive_sha256','artifact')) {
+            if ($manifest.$field -isnot [string]) { throw 'Manifest field must be a string' }
+          }
+          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath "candidate/$env:ZIP_NAME").Hash.ToLowerInvariant()
+          if (($manifest.schema -isnot [long] -and $manifest.schema -isnot [int]) -or $manifest.schema -ne 1 -or $manifest.unsigned -isnot [bool] -or !$manifest.unsigned -or $manifest.toolchain -cne '1.100.1-x86_64-pc-windows-msvc' -or $manifest.repository -cne $env:GITHUB_REPOSITORY -or $manifest.commit -cne $env:GITHUB_SHA -or $manifest.version -cne $env:VERSION -or $manifest.artifact -cne $env:ARTIFACT_NAME -or $manifest.archive -cne $env:ZIP_NAME -or $manifest.archive_sha256 -cne $env:ZIP_SHA256 -or $actual -cne $env:ZIP_SHA256) { throw 'Artifact manifest/SHA mismatch' }
+          $sums = @{}
+          foreach ($line in Get-Content -LiteralPath candidate/SHA256SUMS.txt) {
+            if ($line -cnotmatch '\A([a-f0-9]{64})  ([A-Za-z0-9_.-]+)\z' -or $matches[2] -cnotin $expected -or $sums.ContainsKey($matches[2])) { throw 'Invalid checksum list' }
+            $sums[$matches[2]] = $matches[1]
+          }
+          if ($sums.Count -ne $expected.Count) { throw 'Missing file checksums' }
+          $archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath "candidate/$env:ZIP_NAME").Path)
+          try {
+            $entries = @($archive.Entries)
+            if ($entries.Count -ne ($expected.Count+1) -or @(Compare-Object -CaseSensitive -ReferenceObject @($expected+'SHA256SUMS.txt') -DifferenceObject @($entries.FullName)).Count -ne 0) { throw 'Unexpected ZIP entry names' }
+            [long]$total = 0
+            foreach ($entry in $entries) {
+              if ($entry.Length -le 0 -or $entry.Length -gt 100MB -or $entry.FullName -cne $entry.Name) { throw 'Invalid ZIP entry' }
+              $stream = $entry.Open()
+              $hasher = [Security.Cryptography.IncrementalHash]::CreateHash([Security.Cryptography.HashAlgorithmName]::SHA256)
+              try {
+                $buffer = [byte[]]::new(65536)
+                [long]$seen = 0
+                while (($read = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                  $seen += $read
+                  $total += $read
+                  if ($seen -gt $entry.Length -or $seen -gt 100MB -or $total -gt 200MB) { throw 'ZIP streamed size exceeds bound' }
+                  $hasher.AppendData($buffer, 0, $read)
+                }
+                if ($seen -ne $entry.Length) { throw 'ZIP streamed size does not match entry' }
+                $hash = [Convert]::ToHexString($hasher.GetHashAndReset()).ToLowerInvariant()
+              } finally { $hasher.Dispose(); $stream.Dispose() }
+              $want = if ($entry.Name -ceq 'SHA256SUMS.txt') { (Get-FileHash -Algorithm SHA256 -LiteralPath candidate/SHA256SUMS.txt).Hash.ToLowerInvariant() } else { $sums[$entry.Name] }
+              if ($hash -cne $want) { throw "ZIP checksum mismatch: $($entry.Name)" }
+            }
+          } finally { $archive.Dispose() }
+      - name: Attest exact verified ZIP and manifest
+        id: provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            candidate/${{ env.ZIP_NAME }}
+            candidate/release-manifest.json
+      - name: Require cryptographic provenance for both exact subjects
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ATTESTATION_BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($name in @($env:ZIP_NAME,'release-manifest.json')) {
+            gh attestation verify "candidate/$name" --bundle $env:ATTESTATION_BUNDLE --repo $env:GITHUB_REPOSITORY --signer-workflow 'LanceOsom/.github/.github/workflows/windows-candidate-provenance.yml' --signer-digest $env:SIGNER_SHA --source-digest $env:GITHUB_SHA --source-ref 'refs/heads/main' --deny-self-hosted-runners --predicate-type 'https://slsa.dev/provenance/v1'
+            if ($LASTEXITCODE -ne 0) { throw 'Missing or invalid artifact provenance; stop before release' }
+          }
