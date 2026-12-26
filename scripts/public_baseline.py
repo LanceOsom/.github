@@ -36,6 +36,10 @@ def require(condition, reason):
         raise Blocked(reason)
 
 
+def positive_id(value):
+    return type(value) is int and value > 0
+
+
 def digest(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -113,7 +117,8 @@ class GitHub:
 def identity(api, args):
     prefix = f"repos/{args.repo}"
     repo = api.get(prefix)
-    require(repo.get("full_name") == args.repo and repo.get("id") == args.repo_id
+    require(repo.get("full_name") == args.repo and positive_id(repo.get("id"))
+            and repo.get("id") == args.repo_id
             and repo.get("owner", {}).get("login") == OWNER
             and repo.get("owner", {}).get("type") == "User",
             "Repository identity changed")
@@ -194,12 +199,13 @@ def actual_rules(api, prefix, repo, branch):
     validated = set()
     for rule in rules:
         rule_id = rule.get("ruleset_id")
-        require(isinstance(rule_id, int) and rule.get("ruleset_source_type") == "Repository"
+        require(positive_id(rule_id) and rule.get("ruleset_source_type") == "Repository"
                 and rule.get("ruleset_source") == repo["full_name"],
                 "Unexpected effective rule source")
         if rule_id not in validated:
             detail = api.get(f"{prefix}/rulesets/{rule_id}")
-            require(detail.get("id") == rule_id and detail.get("enforcement") == "active"
+            require(positive_id(detail.get("id")) and detail.get("id") == rule_id
+                    and detail.get("enforcement") == "active"
                     and detail.get("bypass_actors") == [], "Ruleset bypass or enforcement unreadable")
             validated.add(rule_id)
         rule_type = rule.get("type")
@@ -222,7 +228,7 @@ def green_checks(api, prefix, sha, expected):
         require(len(matches) == 1, f"Missing or ambiguous check: {context}")
         check = matches[0]
         require(check.get("head_sha") == sha and check.get("status") == "completed"
-                and check.get("conclusion") == "success" and check.get("id")
+                and check.get("conclusion") == "success" and positive_id(check.get("id"))
                 and check.get("app", {}).get("id") == ACTIONS_APP
                 and check.get("app", {}).get("slug") == "github-actions",
                 f"Required check not green at exact SHA: {context}")
@@ -230,20 +236,22 @@ def green_checks(api, prefix, sha, expected):
     return evidence
 
 
-def workflow_witness(api, prefix, sha, checks, event):
+def workflow_witness(api, prefix, sha, checks, event, target_branch=None):
     """Bind actual app check-run IDs to successful jobs in the specified event."""
     runs = api.pages(f"{prefix}/actions/runs?event={event}&head_sha={sha}", "workflow_runs")
     proved = set()
     for run in runs:
         if (run.get("event") != event or run.get("head_sha") != sha
+                or (event == "push" and run.get("head_branch") != target_branch)
                 or run.get("status") != "completed" or run.get("conclusion") != "success"):
             continue
         run_id = run.get("id")
-        require(isinstance(run_id, int), "Missing workflow run ID")
+        require(positive_id(run_id), "Missing workflow run ID")
         jobs = api.pages(f"{prefix}/actions/runs/{run_id}/jobs?filter=latest", "jobs")
         for job in jobs:
             check_id = checks.get(job.get("name"))
-            if (check_id and job.get("head_sha") == sha and job.get("run_id") == run_id
+            if (check_id and job.get("head_sha") == sha and positive_id(job.get("run_id"))
+                    and job.get("run_id") == run_id
                     and job.get("status") == "completed" and job.get("conclusion") == "success"
                     and job.get("check_run_url") == f"https://api.github.com/{prefix}/check-runs/{check_id}"):
                 proved.add(job["name"])
@@ -284,10 +292,10 @@ def codeql(api, prefix, args):
         # latest analysis instead of choosing an older passing scan.
         latest = matches[0]
         require(latest.get("commit_sha") == args.sha and latest.get("error") == ""
-                and latest.get("warning") == "" and latest.get("id")
-                and isinstance(latest.get("rules_count"), int) and latest["rules_count"] > 0,
+                and latest.get("warning") == "" and positive_id(latest.get("id"))
+                and positive_id(latest.get("rules_count")),
                 f"CodeQL analysis missing, stale or degraded for {language}")
-        require(isinstance(latest.get("results_count"), int) and latest["results_count"] >= 0,
+        require(type(latest.get("results_count")) is int and latest["results_count"] >= 0,
                 f"CodeQL result count unavailable for {language}")
         evidence[language] = {"analysis_id": latest["id"], "results_count": latest["results_count"]}
     return evidence
@@ -371,7 +379,7 @@ def preflight(api, args):
     require(all(statuses.values()), "Native security settings not all enabled")
     require(GATE_RULES <= types and set(args.required_check) <= checks, "Required branch rules or CI checks missing")
     ci = green_checks(api, prefix, args.sha, checks)
-    workflow_witness(api, prefix, args.sha, ci, "push")
+    workflow_witness(api, prefix, args.sha, ci, "push", args.branch)
     scans = codeql(api, prefix, args)
     artifact = Path(args.artifact).resolve(strict=True)
     require(artifact.is_file() and digest(artifact) == args.artifact_sha256, "Candidate artifact digest differs")
@@ -406,10 +414,13 @@ def parse_args(argv):
             and args.repo_id > 0 and SHA.fullmatch(args.sha), "Invalid repository identity or SHA")
     require(re.fullmatch(r"[A-Za-z0-9_.-]+", args.branch) and args.branch not in {".", ".."},
             "Invalid target branch")
-    require(all(x and len(x) <= 150 and "\n" not in x for x in args.required_check), "Invalid check name")
+    require(all(x and len(x) <= 150 and not any(ord(c) < 32 or ord(c) == 127 for c in x)
+                for x in args.required_check), "Invalid check name")
+    require(args.pr_witness is None or positive_id(args.pr_witness), "Invalid PR witness")
     if not args.plan:
         require(args.artifact and args.artifact_sha256 and re.fullmatch(r"[0-9a-f]{64}", args.artifact_sha256)
                 and args.signer and SIGNER.fullmatch(args.signer)
+                and args.signer.split("/")[1] not in {".", ".."}
                 and args.signer_sha and SHA.fullmatch(args.signer_sha),
                 "Exact artifact digest and pinned signer required")
     return args

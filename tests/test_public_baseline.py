@@ -35,7 +35,7 @@ def job(sha, check_id, run_id):
 
 
 def run(sha, event, run_id):
-    return {"id": run_id, "head_sha": sha, "event": event,
+    return {"id": run_id, "head_sha": sha, "event": event, "head_branch": "main",
             "status": "completed", "conclusion": "success"}
 
 
@@ -181,6 +181,50 @@ class BaselineTests(unittest.TestCase):
     def test_check_not_from_push_run(self):
         self.api.data[PREFIX + "/actions/runs/91/jobs?filter=latest"][0]["check_run_url"] += "4"
         self.reject("exact push")
+
+
+    def test_push_witness_rejects_wrong_branch(self):
+        item = self.api.data[PREFIX + f"/actions/runs?event=push&head_sha={SHA}"][0]
+        item["head_branch"] = "not-main"
+        self.reject("exact push")
+
+    def test_boolean_and_nonpositive_ids_rejected(self):
+        checks = self.api.data[PREFIX + f"/commits/{SHA}/check-runs?filter=latest"]
+        for value in (True, 0, -1, "81"):
+            with self.subTest(check_id=value):
+                checks[0]["id"] = value
+                self.reject("not green")
+        checks[0]["id"] = 81
+        runs = self.api.data[PREFIX + f"/actions/runs?event=push&head_sha={SHA}"]
+        for value in (True, 0, -1, "91"):
+            with self.subTest(run_id=value):
+                runs[0]["id"] = value
+                self.reject("workflow run ID")
+        runs[0]["id"] = 91
+        rules = self.api.data[PREFIX + "/rules/branches/main"]
+        for value in (True, 0, -1, "42"):
+            with self.subTest(ruleset_id=value):
+                rules[0]["ruleset_id"] = value
+                self.reject("effective rule source")
+
+    def test_codeql_boolean_counts_and_invalid_ids_rejected(self):
+        record = self.api.data[PREFIX + "/code-scanning/analyses?tool_name=CodeQL&ref=refs%2Fheads%2Fmain"][0]
+        for field, value in (("id", True), ("id", -1), ("rules_count", True), ("results_count", False)):
+            with self.subTest(field=field, value=value):
+                original = record[field]
+                record[field] = value
+                self.reject("CodeQL")
+                record[field] = original
+
+    def test_argument_path_and_control_char_validation(self):
+        common = ["--repo", REPO, "--repo-id", "123", "--sha", SHA, "--language", "rust"]
+        for extra in (["--plan", "--required-check", "a\rb"],
+                      ["--plan", "--required-check", CHECK, "--pr-witness", "0"],
+                      ["--plan", "--required-check", CHECK, "--pr-witness", "-1"],
+                      ["--required-check", CHECK, "--artifact", "fixture.zip", "--artifact-sha256", "a"*64,
+                       "--signer", "LanceOsom/../.github/workflows/a.yml", "--signer-sha", SIGNER_SHA]):
+            with self.subTest(extra=extra), self.assertRaises(gate.Blocked):
+                gate.parse_args(common + extra)
 
     def test_codeql_missing_language(self):
         self.api.data[PREFIX + "/code-scanning/default-setup"]["languages"] = ["rust"]
