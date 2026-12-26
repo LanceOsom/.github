@@ -183,8 +183,57 @@ def main():
         zpath.write_bytes(bad)
         corrupt={**manifest,"archive_sha256":digest(bad)}
         mpath.write_text(json.dumps(corrupt),encoding="utf-8")
-        run(verify,root,{**base,"ZIP_SHA256":digest(bad)},False,"declared/streamed ZIP size mismatch",expected_error=("ZIP streamed size exceeds bound","ZIP streamed size does not match entry","CRC32 checksum"))
+        # .NET may reject the corrupt declared size at CRC validation, expose
+        # excess/truncated bytes, or truncate the stream and fail the content
+        # digest. All are specific fail-closed outcomes for this corrupt archive.
+        # The ZIP hash and manifest deliberately match the corrupted ZIP so
+        # this fixture cannot pass merely by hitting the outer SHA check.
+        run(
+            verify, root, {**base, "ZIP_SHA256": digest(bad)}, False,
+            "corrupt ZIP declared size rejected",
+            expected_error=(
+                "ZIP streamed size exceeds bound",
+                "ZIP streamed size does not match entry",
+                "CRC32 checksum",
+                "ZIP checksum mismatch: agentup.exe",
+            ),
+        )
         zpath.write_bytes(original); mpath.write_text(json.dumps(manifest),encoding="utf-8")
+
+        # Exercise the exact production streaming guard independently of ZIP
+        # decompressor behavior. A MemoryStream delivers the chosen byte count
+        # unchanged on Windows and Linux; no production code is duplicated.
+        start = "$hasher = [Security.Cryptography.IncrementalHash]::CreateHash"
+        end = "} finally { $hasher.Dispose(); $stream.Dispose() }"
+        assert verify.count(start) == 1 and verify.count(end) == 1
+        stream_guard = start + verify.split(start, 1)[1].split(end, 1)[0] + end
+        def stream_setup(length, total):
+            return (
+                "$stream = [IO.MemoryStream]::new([byte[]]@(1,2,3))\n"
+                f"$entry = [pscustomobject]@{{Length={length}}}\n"
+                f"[long]$total = {total}\n"
+            )
+        expected_digest = digest(bytes([1, 2, 3]))
+        run(
+            stream_setup(3, 0) + stream_guard
+            + f"\nif ($hash -cne '{expected_digest}' -or $total -ne 3) {{ throw 'Valid stream digest/count mismatch' }}\n",
+            root, base, True, "stream guard valid bytes/count/digest",
+        )
+        run(
+            stream_setup(2, 0) + stream_guard, root, base, False,
+            "stream guard actual bytes above declared size",
+            expected_error="ZIP streamed size exceeds bound",
+        )
+        run(
+            stream_setup(4, 0) + stream_guard, root, base, False,
+            "stream guard actual bytes below declared size",
+            expected_error="ZIP streamed size does not match entry",
+        )
+        run(
+            stream_setup(3, 200 * 1024 * 1024 - 2) + stream_guard, root, base, False,
+            "stream guard aggregate bound",
+            expected_error="ZIP streamed size exceeds bound",
+        )
         for mode,success in [
             ("clean",True),("duplicate",False),("pagination_failure",False),("invalid_page",False),("invalid_record",False),
             ("tag_exists",False),("tag_unavailable",False),("wrong_create_sha",False),
