@@ -1,0 +1,91 @@
+name: Reusable Windows draft release
+on:
+  workflow_call:
+    inputs:
+      approved_sha:
+        required: true
+        type: string
+      version:
+        required: true
+        type: string
+      artifact_name:
+        required: true
+        type: string
+      zip_sha256:
+        required: true
+        type: string
+permissions:
+  contents: write
+jobs:
+  draft:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    env:
+      APPROVED_SHA: ${{ inputs.approved_sha }}
+      VERSION: ${{ inputs.version }}
+      ARTIFACT_NAME: ${{ inputs.artifact_name }}
+      ZIP_SHA256: ${{ inputs.zip_sha256 }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Require explicit exact-SHA dispatch and allowed repository
+        run: |
+          if ($env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or $env:GITHUB_REF -cne 'refs/heads/main' -or $env:APPROVED_SHA -notmatch '^[a-f0-9]{40}$' -or $env:APPROVED_SHA -cne $env:GITHUB_SHA) { throw 'Exact approved main SHA required' }
+          if ($env:VERSION -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' -or $env:ZIP_SHA256 -notmatch '^[a-f0-9]{64}$') { throw 'Invalid release version or SHA-256' }
+          switch ($env:GITHUB_REPOSITORY.ToLowerInvariant()) {
+            'lanceosom/agentup' { $slug='agentup'; $files='agentup.exe,agentupw.exe,LICENSE,README.md' }
+            'lanceosom/butler-win' { $slug='butler-win'; $files='butler.exe,LICENSE,README.md,THIRD_PARTY_LICENSES.md' }
+            default { throw 'Draft not enabled for this repository; CursorPop tag/version needs reconciliation first' }
+          }
+          if ($env:ARTIFACT_NAME -cne "portable-$slug-$env:GITHUB_SHA") { throw 'Artifact name does not match approved SHA' }
+          @("SLUG=$slug", "FILES=$files", "ZIP_NAME=$slug-v$env:VERSION-windows-x64-unsigned.zip") | Out-File -LiteralPath $env:GITHUB_ENV -Append -Encoding utf8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: candidate
+      - name: Independently verify artifact without executing it
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expected = @($env:FILES -split ',')
+          $outer = @(Get-ChildItem -LiteralPath candidate -Force | Select-Object -ExpandProperty Name)
+          if (@(Compare-Object -CaseSensitive -ReferenceObject @($env:ZIP_NAME,'SHA256SUMS.txt','release-manifest.json') -DifferenceObject $outer).Count -ne 0) { throw 'Unexpected artifact contents' }
+          $manifest = Get-Content -LiteralPath candidate/release-manifest.json -Raw | ConvertFrom-Json
+          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath "candidate/$env:ZIP_NAME").Hash.ToLowerInvariant()
+          if ($manifest.schema -ne 1 -or $manifest.unsigned -ne $true -or $manifest.repository -cne $env:GITHUB_REPOSITORY -or $manifest.commit -cne $env:GITHUB_SHA -or $manifest.version -cne $env:VERSION -or $manifest.artifact -cne $env:ARTIFACT_NAME -or $manifest.archive -cne $env:ZIP_NAME -or $manifest.archive_sha256 -cne $env:ZIP_SHA256 -or $actual -cne $env:ZIP_SHA256) { throw 'Artifact manifest/SHA mismatch' }
+          $sums = @{}
+          foreach ($line in Get-Content -LiteralPath candidate/SHA256SUMS.txt) {
+            if ($line -cnotmatch '^([a-f0-9]{64})  ([A-Za-z0-9_.-]+)$' -or $matches[2] -cnotin $expected -or $sums.ContainsKey($matches[2])) { throw 'Invalid checksum list' }
+            $sums[$matches[2]] = $matches[1]
+          }
+          if ($sums.Count -ne $expected.Count) { throw 'Missing file checksums' }
+          $archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath "candidate/$env:ZIP_NAME").Path)
+          try {
+            $entries = @($archive.Entries)
+            if ($entries.Count -ne ($expected.Count+1) -or @(Compare-Object -CaseSensitive -ReferenceObject @($expected+'SHA256SUMS.txt') -DifferenceObject @($entries.FullName)).Count -ne 0) { throw 'Unexpected ZIP entry names' }
+            foreach ($entry in $entries) {
+              if ($entry.Length -le 0 -or $entry.Length -gt 100MB -or $entry.FullName -cne $entry.Name) { throw 'Invalid ZIP entry' }
+              $stream = $entry.Open()
+              try { $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream)).ToLowerInvariant() } finally { $stream.Dispose() }
+              $want = if ($entry.Name -ceq 'SHA256SUMS.txt') { (Get-FileHash -Algorithm SHA256 -LiteralPath candidate/SHA256SUMS.txt).Hash.ToLowerInvariant() } else { $sums[$entry.Name] }
+              if ($hash -cne $want) { throw "ZIP checksum mismatch: $($entry.Name)" }
+            }
+          } finally { $archive.Dispose() }
+      - name: Create unpublished unsigned prerelease draft only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $tag = "v$env:VERSION"
+          foreach ($path in @("repos/$env:GITHUB_REPOSITORY/git/ref/tags/$tag", "repos/$env:GITHUB_REPOSITORY/releases/tags/$tag")) {
+            $result = @(gh api --include $path 2>&1)
+            if ($LASTEXITCODE -eq 0) { throw 'Tag/release already exists; never overwrite' }
+            if (($result -join "`n") -notmatch '(?m)^HTTP/[^\s]+ 404\b') { throw 'Could not prove tag/release absence' }
+          }
+          @('Unsigned Windows x64 portable PRE-RELEASE. Verify both the ZIP and extracted file checksums. Do not bypass Windows security warnings; build from reviewed source if needed.', "Source: $env:GITHUB_SHA", "Archive SHA-256: $env:ZIP_SHA256", 'No automatic publishing, signing or marketplace submission.') | Set-Content -LiteralPath release-notes.txt -Encoding utf8NoBOM
+          gh release create $tag "candidate/$env:ZIP_NAME" 'candidate/SHA256SUMS.txt' 'candidate/release-manifest.json' --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title "$env:SLUG $env:VERSION (unsigned preview)" --notes-file release-notes.txt --draft --prerelease
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $r = gh release view $tag --repo $env:GITHUB_REPOSITORY --json isDraft,isPrerelease,targetCommitish,tagName,assets,url | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or !$r.isDraft -or !$r.isPrerelease -or $r.targetCommitish -cne $env:GITHUB_SHA -or $r.tagName -cne $tag -or @(Compare-Object -CaseSensitive -ReferenceObject @($env:ZIP_NAME,'SHA256SUMS.txt','release-manifest.json') -DifferenceObject @($r.assets.name)).Count -ne 0) { throw 'Draft verification failed; inspect before publishing' }
+          $r.url

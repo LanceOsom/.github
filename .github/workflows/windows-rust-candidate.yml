@@ -1,0 +1,115 @@
+name: Reusable Windows Rust portable candidate
+on:
+  workflow_call:
+    outputs:
+      version:
+        value: ${{ jobs.build.outputs.version }}
+      artifact_name:
+        value: ${{ jobs.build.outputs.artifact_name }}
+      zip_sha256:
+        value: ${{ jobs.build.outputs.zip_sha256 }}
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+      artifact_name: ${{ steps.package.outputs.artifact_name }}
+      zip_sha256: ${{ steps.package.outputs.zip_sha256 }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Reject untrusted event, branch or repository
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_EVENT_NAME -notin @('push', 'workflow_dispatch') -or $env:GITHUB_REF -cne 'refs/heads/main' -or $env:GITHUB_SHA -notmatch '^[a-f0-9]{40}$') { throw 'Trusted main push or dispatch required' }
+          switch ($env:GITHUB_REPOSITORY.ToLowerInvariant()) {
+            'lanceosom/agentup' { $slug='agentup'; $product='agentup'; $abi='msvc'; $bins='agentup.exe,agentupw.exe'; $docs='LICENSE,README.md' }
+            'lanceosom/butler-win' { $slug='butler-win'; $product='butler'; $abi='msvc'; $bins='butler.exe'; $docs='LICENSE,README.md,THIRD_PARTY_LICENSES.md' }
+            'lanceosom/cursorpop' { $slug='cursorpop'; $product='cursorpop'; $abi='gnu'; $bins='cursorpop.exe'; $docs='LICENSE,README.md' }
+            default { throw 'Repository not allowlisted' }
+          }
+          @("SLUG=$slug", "PRODUCT=$product", "ABI=$abi", "BINARIES=$bins", "DOCS=$docs", "RUST_TOOLCHAIN=1.100.1-x86_64-pc-windows-$abi") | Out-File -LiteralPath $env:GITHUB_ENV -Append -Encoding utf8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Exact source and pinned Rust
+        run: |
+          if ((git rev-parse HEAD) -cne $env:GITHUB_SHA -or $LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath 'Cargo.lock')) { throw 'Checkout/lock verification failed' }
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal --component rustfmt --component clippy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup run $env:RUST_TOOLCHAIN cargo fetch --locked
+      - name: Locked formatting, lint and tests
+        run: |
+          rustup run $env:RUST_TOOLCHAIN cargo fmt --all -- --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup run $env:RUST_TOOLCHAIN cargo clippy --locked --offline --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup run $env:RUST_TOOLCHAIN cargo test --locked --offline --all-targets
+      - name: Keep Butler's existing source audit
+        if: github.repository == 'LanceOsom/butler-win'
+        run: .\build.ps1 audit
+      - name: Determine exact Cargo package version
+        run: |
+          $json = rustup run $env:RUST_TOOLCHAIN cargo metadata --locked --offline --no-deps --format-version 1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $packages = @(($json | ConvertFrom-Json).packages | Where-Object { $_.name -ceq $env:PRODUCT })
+          if ($packages.Count -ne 1 -or $packages[0].version -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') { throw 'Expected one stable Cargo version' }
+          "VERSION=$($packages[0].version)" | Out-File -LiteralPath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Two locked reproducible release builds
+        run: |
+          $link = if ($env:ABI -ceq 'msvc') { '/Brepro' } else { '-Wl,--no-insert-timestamp' }
+          $env:CARGO_ENCODED_RUSTFLAGS = @('-C', "link-arg=$link", "--remap-path-prefix=$env:GITHUB_WORKSPACE=/src/$env:SLUG", "--remap-path-prefix=$env:USERPROFILE=/user") -join [char]31
+          foreach ($dir in @('target/repro-a','target/repro-b')) {
+            if (Test-Path -LiteralPath $dir) { throw 'Release target already exists' }
+            rustup run $env:RUST_TOOLCHAIN cargo build --locked --offline --release --target-dir $dir
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Package reproducible binaries, docs and checksums
+        id: package
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $files = @($env:BINARIES -split ',') + @($env:DOCS -split ',')
+          $out = 'target/portable-package'
+          $dist = 'target/distribution'
+          foreach ($d in @($out,$dist)) {
+            if (Test-Path -LiteralPath $d) { throw 'Package directory already exists' }
+            New-Item -ItemType Directory -Path $d | Out-Null
+          }
+          foreach ($name in $env:BINARIES -split ',') {
+            $a = Get-Item -LiteralPath "target/repro-a/release/$name"
+            $b = Get-Item -LiteralPath "target/repro-b/release/$name"
+            if ($a.Length -le 0 -or $a.Attributes -band [IO.FileAttributes]::ReparsePoint -or $b.Attributes -band [IO.FileAttributes]::ReparsePoint -or (Get-FileHash -Algorithm SHA256 -LiteralPath $a.FullName).Hash -cne (Get-FileHash -Algorithm SHA256 -LiteralPath $b.FullName).Hash) { throw "Invalid or differing release binary: $name" }
+            Copy-Item -LiteralPath $a.FullName -Destination $out
+          }
+          foreach ($name in $env:DOCS -split ',') {
+            $f = Get-Item -LiteralPath $name
+            if ($f.PSIsContainer -or $f.Length -le 0 -or $f.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Invalid documentation: $name" }
+            Copy-Item -LiteralPath $f.FullName -Destination $out
+          }
+          $sums = foreach ($name in $files) {
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath "$out/$name").Hash.ToLowerInvariant()
+            "$hash  $name"
+          }
+          $sums | Set-Content -LiteralPath "$out/SHA256SUMS.txt" -Encoding utf8NoBOM
+          $zipName = "$env:SLUG-v$env:VERSION-windows-x64-unsigned.zip"
+          $paths = @($files + 'SHA256SUMS.txt' | ForEach-Object { Join-Path $out $_ })
+          Compress-Archive -LiteralPath $paths -DestinationPath "$dist/$zipName"
+          Copy-Item -LiteralPath "$out/SHA256SUMS.txt" -Destination $dist
+          $zipHash = (Get-FileHash -Algorithm SHA256 -LiteralPath "$dist/$zipName").Hash.ToLowerInvariant()
+          $artifact = "portable-$env:SLUG-$env:GITHUB_SHA"
+          @{ schema=1; repository=$env:GITHUB_REPOSITORY; commit=$env:GITHUB_SHA; version=$env:VERSION; toolchain=$env:RUST_TOOLCHAIN; archive=$zipName; archive_sha256=$zipHash; artifact=$artifact; unsigned=$true } | ConvertTo-Json -Compress | Set-Content -LiteralPath "$dist/release-manifest.json" -Encoding utf8NoBOM
+          @("version=$env:VERSION", "artifact_name=$artifact", "zip_sha256=$zipHash") | Out-File -LiteralPath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          @("Archive SHA256: $zipHash  $zipName") + $sums | Out-File -LiteralPath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+      - name: Retain exact-SHA candidate (never publish)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.package.outputs.artifact_name }}
+          path: target/distribution/
+          if-no-files-found: error
+          retention-days: 14
