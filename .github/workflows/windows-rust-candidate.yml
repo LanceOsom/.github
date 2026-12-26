@@ -25,11 +25,11 @@ jobs:
       - name: Reject untrusted event, branch or repository
         run: |
           $ErrorActionPreference = 'Stop'
-          if ($env:GITHUB_EVENT_NAME -notin @('push', 'workflow_dispatch') -or $env:GITHUB_REF -cne 'refs/heads/main' -or $env:GITHUB_SHA -notmatch '^[a-f0-9]{40}$') { throw 'Trusted main push or dispatch required' }
+          if ($env:GITHUB_EVENT_NAME -cnotin @('push', 'workflow_dispatch') -or $env:GITHUB_REF -cne 'refs/heads/main' -or $env:GITHUB_SHA -cnotmatch '\A[a-f0-9]{40}\z') { throw 'Trusted main push or dispatch required' }
           switch ($env:GITHUB_REPOSITORY.ToLowerInvariant()) {
             'lanceosom/agentup' { $slug='agentup'; $product='agentup'; $abi='msvc'; $bins='agentup.exe,agentupw.exe'; $docs='LICENSE,README.md' }
             'lanceosom/butler-win' { $slug='butler-win'; $product='butler'; $abi='msvc'; $bins='butler.exe'; $docs='LICENSE,README.md,THIRD_PARTY_LICENSES.md' }
-            'lanceosom/cursorpop' { $slug='cursorpop'; $product='cursorpop'; $abi='gnu'; $bins='cursorpop.exe'; $docs='LICENSE,README.md' }
+            'lanceosom/cursorpop' { throw 'CursorPop GNU distribution blocked pending pinned toolchain and hosted parity proof' }
             default { throw 'Repository not allowlisted' }
           }
           @("SLUG=$slug", "PRODUCT=$product", "ABI=$abi", "BINARIES=$bins", "DOCS=$docs", "RUST_TOOLCHAIN=1.100.1-x86_64-pc-windows-$abi") | Out-File -LiteralPath $env:GITHUB_ENV -Append -Encoding utf8
@@ -59,7 +59,7 @@ jobs:
           $json = rustup run $env:RUST_TOOLCHAIN cargo metadata --locked --offline --no-deps --format-version 1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $packages = @(($json | ConvertFrom-Json).packages | Where-Object { $_.name -ceq $env:PRODUCT })
-          if ($packages.Count -ne 1 -or $packages[0].version -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') { throw 'Expected one stable Cargo version' }
+          if ($packages.Count -ne 1 -or $packages[0].version -isnot [string] -or $packages[0].version.Length -gt 60 -or $packages[0].version -cnotmatch '\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z') { throw 'Expected one stable Cargo version' }
           "VERSION=$($packages[0].version)" | Out-File -LiteralPath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Two locked reproducible release builds
         run: |
